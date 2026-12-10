@@ -122,11 +122,243 @@ class SiteWatcha(object):
         except Exception:
             logger.exception(f'keyword: {keyword}, content_type: {content_type}')
 
+
+    _HTML_HEADERS = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'ko-KR,ko;q=0.9',
+        'Referer': 'https://pedia.watcha.com/',
+    }
+
+    @classmethod
+    def _fetch_detail_html(cls, code):
+        """Fetch the server-rendered Pedia content page for a code (mXXXX/tXXXX)."""
+        import re as _re
+        url = 'https://pedia.watcha.com/ko/contents/%s' % code
+        resp = SiteUtil.get_response(
+            url,
+            headers=cls._HTML_HEADERS,
+            proxy_url=cls._proxy_url,
+            cookies=cls._watcha_cookie,
+        )
+        return resp.text
+
+    @classmethod
+    def _parse_detail_html(cls, html_text):
+        """Parse a Pedia detail page into the API-shaped dict info_basic expects.
+        Sources (stable, no hashed CSS classes):
+          - JSON-LD Movie/TVSeries block: title, year, plot, genres, poster,
+            director, average rating.
+          - Header line "2019 · 로맨스/드라마 · 노르웨이, 스웨덴, 덴마크": year,
+            genres, nations.
+          - "2시간 10분" runtime text.
+          - Flight payload regex: originalTitle, ageRatingShort/Long.
+        Credits: director only (from JSON-LD); actors are not server-rendered.
+        Returns a dict with the keys info_basic reads, or None on failure.
+        """
+        import re as _re
+        import html as _html
+        import json as _json
+
+        def _clean(s):
+            if s is None:
+                return ''
+            s = _html.unescape(s)
+            s = _re.sub(r'\s+', ' ', s).strip()
+            return s
+
+        data = {}
+        # --- JSON-LD Movie / TVSeries ---
+        ld = None
+        for m in _re.finditer(r'<script[^>]*ld\+json[^>]*>(.*?)</script>', html_text, _re.S):
+            try:
+                d = _json.loads(m.group(1))
+            except Exception:
+                continue
+            if isinstance(d, dict) and d.get('@type') in ('Movie', 'TVSeries', 'TVEpisode'):
+                ld = d
+                break
+        if ld:
+            data['title'] = ld.get('name', '')
+            try:
+                data['year'] = int(str(ld.get('datePublished', ''))[:4])
+            except Exception:
+                pass
+            data['description'] = ld.get('description', '') or ''
+            genres = ld.get('genre') or []
+            if isinstance(genres, str):
+                genres = [genres]
+            data['genres'] = genres
+            poster = ld.get('image', '') or ''
+            data['poster'] = {'hd': poster, 'medium': poster, 'small': poster} if poster else {}
+            data['stillcut'] = {}
+            # director (JSON-LD only lists director, not actors)
+            credits = []
+            for person in (ld.get('director') or []):
+                if isinstance(person, dict) and person.get('name'):
+                    credits.append({'person': {'name': person['name'], 'photo': None}, 'type': 'Director'})
+            data['credits'] = {'result': credits}
+            agg = ld.get('aggregateRating') or {}
+            try:
+                data['rating'] = float(agg.get('ratingValue')) if agg.get('ratingValue') is not None else None
+            except Exception:
+                data['rating'] = None
+        # --- <title> fallback ---
+        if not data.get('title'):
+            m = _re.search(r'<title>(.*?)</title>', html_text, _re.S)
+            if m:
+                t = _clean(m.group(1))
+                mm = _re.match(r'^(.*?)\s*\((\d{4})\)', t)
+                if mm:
+                    data['title'] = mm.group(1).strip()
+                    try:
+                        data['year'] = int(mm.group(2))
+                    except Exception:
+                        pass
+                else:
+                    data['title'] = t.split(' - ')[0].strip()
+        # --- meta description fallback for plot ---
+        if not data.get('description'):
+            m = _re.search(r'<meta name="description" content="(.*?)"', html_text, _re.S)
+            if m:
+                data['description'] = _clean(m.group(1))
+        # --- poster fallback (og:image) ---
+        if not (data.get('poster') or {}).get('hd'):
+            m = _re.search(r'<meta property="og:image" content="([^"]+)"', html_text)
+            if m:
+                p = m.group(1)
+                data['poster'] = {'hd': p, 'medium': p, 'small': p}
+        # --- header line: year · genres · nations ---
+        m = _re.search(r'>(\d{4})\s*·\s*([^<·]+?)\s*·\s*([^<]+?)<', html_text)
+        if m:
+            try:
+                data['year'] = int(m.group(1))
+            except Exception:
+                pass
+            if not data.get('genres'):
+                data['genres'] = [g.strip() for g in m.group(2).split('/') if g.strip()]
+            nations_raw = m.group(3).strip()
+            data['nations'] = [{'name': n.strip()} for n in nations_raw.split(',') if n.strip()]
+        else:
+            # TV season header has no nations: "2015 · 드라마"
+            m2 = _re.search(r'>(\d{4})\s*·\s*([^<]+?)<', html_text)
+            if m2:
+                try:
+                    data['year'] = int(m2.group(1))
+                except Exception:
+                    pass
+                if not data.get('genres'):
+                    data['genres'] = [g.strip() for g in m2.group(2).split('/') if g.strip()]
+        if 'nations' not in data:
+            data['nations'] = []
+        if 'genres' not in data:
+            data['genres'] = []
+        if 'credits' not in data:
+            data['credits'] = {'result': []}
+        # --- runtime: "2시간 10분" ---
+        m = _re.search(r'(\d+)시간\s*(\d+)분', html_text)
+        if m:
+            data['duration'] = (int(m.group(1)) * 60 + int(m.group(2))) * 60
+        else:
+            data['duration'] = 0
+        # --- Flight payload: originalTitle, ageRating ---
+        # The payload is JSON-escaped inside a JS string, so quotes may be \".
+        m = _re.search(r'\\?"originalTitle\\?",\\?"([^"\\]+)\\?"', html_text)
+        data['original_title'] = m.group(1) if m else (data.get('title') or '')
+        data['eng_title'] = ''
+        m = _re.search(r'\\?"ageRatingLong\\?",\\?"([^"\\]+)\\?"', html_text)
+        if m:
+            data['age_rating_long'] = m.group(1)
+        m = _re.search(r'\\?"ageRatingShort\\?",\\?"([^"\\]+)\\?"', html_text)
+        if m:
+            data['age_rating_short'] = m.group(1)
+        if not data.get('title'):
+            return None
+        if 'year' not in data:
+            data['year'] = 1900
+        if 'description' not in data:
+            data['description'] = ''
+        return data
+
+    @classmethod
+    def _parse_reviews_html(cls, html_text):
+        """Parse server-rendered comment cards into the API-shaped dict that
+        _append_reviews expects: {'result': {'result': [comment, ...]}}.
+        Each comment: likes_count, user {'name': ...},
+        user_content_action {'rating': 0-10 or None}, text.
+        HTML rating is 0-5 stars; API rating is 0-10, so multiply by 2.
+        Returns None if the page has no comment cards.
+        """
+        import re as _re
+        import html as _html
+
+        def _clean(s):
+            if s is None:
+                return ''
+            s = _html.unescape(s)
+            s = _re.sub(r'<[^>]+>', ' ', s)
+            s = _re.sub(r'\s+', ' ', s).strip()
+            return s
+
+        items = []
+        for m in _re.finditer(r'<li[^>]*>(.*?)</li>', html_text, _re.S):
+            block = m.group(1)
+            if '/ko/comments/' not in block:
+                continue
+            am = _re.search(r'_name_[^"]*">([^<]+)</p>', block)
+            author = _clean(am.group(1)) if am else ''
+            rm = _re.search(r'_ratingText_[^"]*">([\d.]+)</p>', block)
+            rating5 = float(rm.group(1)) if rm else None
+            tm = _re.search(r'_text_l5spm_1[^"]*"[^>]*>(.*?)</p>', block, _re.S)
+            text = _clean(tm.group(1)) if tm else ''
+            lm = _re.search(r'좋아해요</span>\s*(\d+)', block)
+            if lm:
+                likes = int(lm.group(1))
+            else:
+                lm2 = _re.search(r'외\s*(\d+)명이 좋아해요', block)
+                likes = int(lm2.group(1)) + 1 if lm2 else 0
+            if not author and not text:
+                continue
+            items.append({
+                'likes_count': likes,
+                'user': {'name': author},
+                'user_content_action': {'rating': (rating5 * 2 if rating5 is not None else None)},
+                'text': text,
+            })
+        if not items:
+            return None
+        return {'result': {'result': items}}
+
+    @classmethod
+    def _parse_decks_html(cls, html_text):
+        """Parse deck (collection) entries from the Flight payload into the
+        API-shaped dict info_collection expects:
+        {'result': {'result': [{'title': ..., 'likes_count': ...}, ...]}}.
+        The page only embeds the top decks, not all of them; that is enough
+        for the likes-count tag filter. Returns None if none found.
+        """
+        import re as _re
+        items = []
+        pat = _re.compile(r'\\?"([A-Za-z0-9]{10,12})\\?",\\?"((?:[^"\\]|\\.){2,80})\\?",\\?"((?:[^"\\]|\\.){0,200})\\?",(\d+),(\d+),\\?"(\d{4}-\d{2}-\d{2}T[^"\\]+)\\?"')
+        for f in pat.findall(html_text):
+            try:
+                likes = int(f[3])
+            except Exception:
+                continue
+            items.append({'title': f[1], 'likes_count': likes})
+        if not items:
+            return None
+        return {'result': {'result': items}}
+
     @classmethod
     def info_basic(cls, code, entity, api_return=False):
         try:
-            url = 'https://pedia.watcha.com/api/contents/%s' % code
-            data = cls.get_json(url).get('result')
+            # HTML-based detail: pedia detail API (/api/contents) is blocked
+            # (not_allowed_client). Use the server-rendered content page.
+            html_text = cls._fetch_detail_html(code)
+            data = cls._parse_detail_html(html_text)
+            if data is None:
+                return None
             if api_return:
                 return data
             entity.title = data['title']
@@ -179,8 +411,14 @@ class SiteWatcha(object):
     @classmethod
     def info_review(cls, code, entity, api_return=False):
         try:
-            url = 'https://pedia.watcha.com/api/contents/%s/comments?filter=all&order=popular' % code
-            data = cls.get_json(url)
+            # HTML-based reviews: pedia comments API is blocked.
+            # Use the server-rendered comment cards on the content page.
+            html_text = cls._fetch_detail_html(code)
+            data = cls._parse_reviews_html(html_text)
+            if data is None:
+                if api_return:
+                    return None
+                return
             if api_return:
                 return data
             cls._append_reviews(data, entity)
@@ -214,8 +452,14 @@ class SiteWatcha(object):
     @classmethod
     def info_collection(cls, code, entity, api_return=False, like_count=100):
         try:
-            url = 'https://pedia.watcha.com/api/contents/%s/decks' % code
-            data = cls.get_json(url)
+            # HTML-based collections: pedia decks API is blocked.
+            # Use the deck entries embedded in the content page payload.
+            html_text = cls._fetch_detail_html(code)
+            data = cls._parse_decks_html(html_text)
+            if data is None:
+                if api_return:
+                    return None
+                return
             if api_return:
                 return data
             for item in data['result']['result']:
@@ -521,12 +765,14 @@ class SiteWatchaTv(SiteWatcha):
         """현재 시즌을 포함한 같은 시리즈의 전체 시즌. 상세 응답의 series 필드는 일부만 담긴다.
         단일 작품은 빈 목록, 요청 실패는 None."""
         seasons = []
+        # Series API is blocked (not_allowed_client); fall back to [] so the
+        # caller can use the matched season itself instead of failing.
         url = 'https://pedia.watcha.com/api/contents/%s/series' % code
         for _ in range(5):
             data = cls.get_json(url)
             result = data.get('result') if isinstance(data, dict) else None
             if not isinstance(result, dict):
-                return None
+                return []
             seasons += result.get('result') or []
             if not result.get('next_uri'):
                 break
