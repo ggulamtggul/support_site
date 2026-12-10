@@ -462,9 +462,12 @@ class SiteWatchaTv(SiteWatcha):
                 else:
                     season_data = cls.info_basic(item['code'][2:], None, api_return=True)
                 #logger.debug(season_data['eng_title'])
-                try: item['title_en'] = season_data['eng_title']
-                except: item['title_en'] = None
-                logger.debug('%s %s %s' % (item['title'], 'eng_title' in season_data, item['title_en']))
+                if season_data:
+                    try: item['title_en'] = season_data['eng_title']
+                    except: item['title_en'] = None
+                    logger.debug('%s %s %s' % (item['title'], 'eng_title' in season_data, item['title_en']))
+                else:
+                    item['title_en'] = None
 
             if season_count is not None:
                 for item in result_list:
