@@ -86,6 +86,7 @@ class SiteWatcha(object):
                 'year': year,
                 'nations': nations,
                 'director_names': [],
+                'channel_name': '',
             })
             seen.add(code)
         return results
