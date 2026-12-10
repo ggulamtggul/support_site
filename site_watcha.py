@@ -55,18 +55,69 @@ class SiteWatcha(object):
         cls.cache_expiry = cache_expiry
 
     @classmethod
+    def _parse_search_html(cls, html):
+        """Parse pedia search results HTML into API-shaped movie/tv dicts.
+        Uses only stable patterns: /ko/contents/{code} URLs, title attr,
+        year pattern. No hashed CSS class names.
+        Returns list of dicts: code, title, poster {'hd': url}, year,
+        nations [{'name': ...}], director_names [].
+        """
+        import re as _re
+        results = []
+        seen = set()
+        for m in _re.finditer(r'<a title="([^"]+)" href="/ko/contents/([A-Za-z0-9]+)', html):
+            title = m.group(1)
+            code = m.group(2)
+            if code in seen:
+                continue
+            nxt = html.find('<a title="', m.end())
+            end = nxt if 0 < nxt - m.end() < 12000 else m.end() + 12000
+            seg = html[m.end():end]
+            pm = _re.search(r'<img[^>]+src="(https?://[^"]+)"', seg)
+            poster_url = pm.group(1) if pm else ''
+            ym = _re.search(r'>(19\\d\\d|20\\d\\d) · ([^<]+)</div>', seg)
+            year = int(ym.group(1)) if ym else 1900
+            nations_raw = ym.group(2).strip() if ym else ''
+            nations = [{'name': n.strip()} for n in nations_raw.split('/') if n.strip()]
+            results.append({
+                'code': code,
+                'title': title,
+                'poster': {'hd': poster_url} if poster_url else None,
+                'year': year,
+                'nations': nations,
+                'director_names': [],
+            })
+            seen.add(code)
+        return results
+
+    @classmethod
     def _search_api(cls, keyword, content_type='movies'):
         try:
             keyword = str(keyword if keyword is not None else '').strip()
             if not keyword:
                 logger.warning("No keyword")
                 return []
-            url = 'https://pedia.watcha.com/api/searches?query=%s' % quote_plus(keyword, safe='')
-            data = cls.get_json(url)
+            # HTML-based search: pedia API (/api/searches) is blocked
+            # (not_allowed_client). Use the server-rendered search page.
+            url = 'https://pedia.watcha.com/ko/search?query=%s' % quote_plus(keyword, safe='')
+            html_headers = {
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'ko-KR,ko;q=0.9',
+                'Referer': 'https://pedia.watcha.com/',
+            }
+            resp = SiteUtil.get_response(
+                url,
+                headers=html_headers,
+                proxy_url=cls._proxy_url,
+                cookies=cls._watcha_cookie,
+            )
+            items = cls._parse_search_html(resp.text)
             if content_type == 'movies':
-                return data['result']['movies']
+                return [x for x in items if x['code'].startswith('m')]
             elif content_type == 'tv_seasons':
-                return data['result']['tv_seasons']
+                return [x for x in items if x['code'].startswith('t')]
+            return items
         except Exception:
             logger.exception(f'keyword: {keyword}, content_type: {content_type}')
 
