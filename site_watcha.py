@@ -457,17 +457,8 @@ class SiteWatchaTv(SiteWatcha):
             result_list = sorted(result_list, key=lambda k: k['score'], reverse=True)
 
             for item in result_list:
-                if len(item['seasons']) > 0:
-                    season_data = cls.info_basic(item['seasons'][0]['info']['code'][2:], None, api_return=True)
-                else:
-                    season_data = cls.info_basic(item['code'][2:], None, api_return=True)
-                #logger.debug(season_data['eng_title'])
-                if season_data:
-                    try: item['title_en'] = season_data['eng_title']
-                    except: item['title_en'] = None
-                    logger.debug('%s %s %s' % (item['title'], 'eng_title' in season_data, item['title_en']))
-                else:
-                    item['title_en'] = None
+                # Detail API is blocked; skip info_basic eng_title lookup.
+                item['title_en'] = None
 
             if season_count is not None:
                 for item in result_list:
