@@ -164,6 +164,8 @@ class SiteTvingTv(SiteTving):
                 while True:
                     cache_key = f"tving:tv:programs:{program_info['code']}:episodes:page:{page}"
                     episode_data = caching(SupportTving.get_frequency_programid, cache_key, cls.cache_expiry, cls.cache_enable)(program_info['code'], page=page)
+                    if not episode_data or 'result' not in episode_data:
+                        break
                     for epi_all in episode_data['result']:
                         try:
                             epi = epi_all['episode']
@@ -183,7 +185,7 @@ class SiteTvingTv(SiteTving):
                             logger.error(f"Exception:{str(e)}")
                             logger.error(traceback.format_exc())
                     page += 1
-                    if episode_data['has_more'] == 'N' or page == 10:
+                    if episode_data.get('has_more') == 'N' or page == 10:
                         break
         except Exception as e:
             logger.error(f"Exception:{str(e)}")
